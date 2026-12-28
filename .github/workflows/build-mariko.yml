@@ -1,0 +1,72 @@
+name: Build Mariko V2
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Build profile
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+  push:
+    branches: [mariko-v2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-mariko-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      PROFILE: ${{ inputs.profile || 'debug' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/bazel
+        with:
+          cache: ${{ inputs.profile || 'debug' }}
+          upload: false
+      - name: Build boot files and GPU driver
+        shell: bash
+        run: |
+          flags=()
+          if [ "$PROFILE" = release ]; then
+            flags+=(--config=release)
+          fi
+          bazel build "${flags[@]}" //:boot //:gpu
+          if [ "$PROFILE" = release ]; then
+            bazel build --config=release //release:assets
+          fi
+      - name: Collect outputs
+        shell: bash
+        run: |
+          flags=()
+          if [ "$PROFILE" = release ]; then
+            flags+=(--config=release)
+          fi
+          targets=(//:boot //:gpu)
+          if [ "$PROFILE" = release ]; then
+            targets+=(//release:assets)
+          fi
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          bazel cquery "${flags[@]}" --output=files "${targets[@]}" | sort -u > "$RUNNER_TEMP/files.txt"
+          while IFS= read -r f; do
+            if [ -e "$f" ]; then
+              cp -R "$f" "$dist/"
+            fi
+          done < "$RUNNER_TEMP/files.txt"
+          cd "$dist"
+          shasum -a 256 -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mariko-v2-${{ inputs.profile || 'debug' }}-boot-gpu
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
