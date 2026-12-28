@@ -229,7 +229,7 @@ void mvcReadPeakChannels(volatile uint8_t *ahub, uint32_t *left, uint32_t *right
 uint32_t mvcReadPeak(volatile uint8_t *ahub);
 uint32_t mvcReadConfigErr(volatile uint8_t *ahub);
 
-// OPE1 (SwitchAudioOpe.cpp): Switch OLED Q2.30 PEQ (MBDRC bypassed) for speakers, full bypass for headphones.
+// OPE1 (SwitchAudioOpe.cpp): passes audio through; speaker tuning is in the RT5639's EQ/DRC.
 bool opeConfigure(volatile uint8_t *ahub, uint32_t linkRate, bool speakerActive, uint32_t channels);
 void opeEnable(volatile uint8_t *ahub);
 bool opeStop(volatile uint8_t *ahub);

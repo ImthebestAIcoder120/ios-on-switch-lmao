@@ -26,7 +26,7 @@ EXTRA_FEATURES = 0x52545845  # "EXTR"
 IRAM_PARAMS = 0x4D415249  # "IRAM": BL31 reads its parameters from PMC secure scratch 108/109
 # SECURE_SCRATCH108 before the l4t launch on a T210B01 ("T214"), which hekate moves to 112 and U-Boot requires.
 SETUP_DONE = 0x34313254
-PANEL_SAM_AMS699VC01 = 0x2050
+PANEL_INL_P062CCA_AZ1 = 0x0F20
 UART_A = '70006000'
 
 _PARAMS_V1 = 0x100
@@ -190,7 +190,7 @@ HANDOFF = [
     (PMC + 0xB0C, TZ_PARAMS + _PLAT_PARAMS),
     (PMC + 0xB10, IRAM_PARAMS),
     (PMC + 0xB18, SETUP_DONE),
-    (PMC + 0xB1C, PANEL_SAM_AMS699VC01),
+    (PMC + 0xB1C, PANEL_INL_P062CCA_AZ1),
 ]
 
 REGISTERS = TIMERS + CLOCKS + DC_INIT + DC_VIDEO_MODE + WIN_A_PITCH + MEMORY_CONTROLLER + HANDOFF
@@ -257,9 +257,10 @@ BL33_ENV_BLOB = BL33_ENV - 0x1000
 
 
 def fuse_page() -> bytes:
-    """Return the fuse cache as an OLED (Aula, T210B01) reads: ODM4 hardware type 4, ODM28's retail PMIC bit, an ID."""
+    """Return the fuse cache as a Switch 2019 V2 (Mariko, T210B01) reads: ODM4 hardware type 2, ODM28's retail PMIC bit,
+    an ID."""
     page = bytearray(0x1000)
-    struct.pack_into('<I', page, 0x9D8, 4 << 16)
+    struct.pack_into('<I', page, 0x9D8, 2 << 16)
     struct.pack_into('<I', page, 0xA40, 1)
     struct.pack_into('<7I', page, 0xA00, 0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555, 0x66, 0x77)
     return bytes(page)

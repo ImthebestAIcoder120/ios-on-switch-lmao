@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Apple DeviceTree of the native OLED board (generate_adt).
+"""The Apple DeviceTree of the native Switch 2019 V2 (Mariko, Iowa/Modin) board (generate_adt).
 
 //boot:adt's full-RAM root-boot profile, which the package then gives its iPad identity (adt_edit.py).
 
@@ -25,9 +25,9 @@ DRAM_SIZE = 4 << 30
 TIMEBASE_HZ = 19_200_000
 GICD_BASE, GICD_SIZE = 0x50041000, 0x1000
 GICC_BASE, GICC_SIZE = 0x50042000, 0x100
-MODEL = 'Nintendo Switch (OLED model)'
-DISPLAY_DOT_PITCH = 210  # 7.0" 1280x720 physical panel integer PPI (IOMobileFramebuffer dot-pitch).
-COMPATIBLE = ('nvidia,fric', 'nintendo,aula', 'nintendo,nx', 'nvidia,tegra210b01')
+MODEL = 'Nintendo Switch (2019)'
+DISPLAY_DOT_PITCH = 237  # 6.2" 1280x720 physical panel integer PPI (IOMobileFramebuffer dot-pitch).
+COMPATIBLE = ('nvidia,modin', 'nvidia,odin', 'nintendo,iowa', 'nintendo,nx', 'nvidia,tegra210b01')
 ROOT_VOLUME_UUID = '04769D26-2CA0-4825-B443-E2E5F88300F2'
 
 
@@ -58,7 +58,7 @@ def _empty_nvram_proxy() -> list[tuple[str, bytes]]:
     """Return an empty, volatile CHRP v1 bank for the actual IODTNVRAM consumer.
 
     ArmDTPlatform requires this bootstrap service. The 8 KiB bank and 2 KiB
-    common partition are software allocations, not claimed OLED hardware.
+    common partition are software allocations, not claimed Switch hardware.
     No system partition, policy variable, controller or persistence is supplied.
     """
 

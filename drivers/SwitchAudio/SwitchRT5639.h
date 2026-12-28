@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The OLED's Realtek RT5639 (rt5640 family) on I2C1, for SwitchAudio: register access, async probe, static link setup,
+// The Switch's Realtek RT5639 (rt5640 family) on I2C1, for SwitchAudio: register access, async probe, static link setup,
 // hybrid analog/digital gain staging, and rt5640.c bias, depop and DAPM power steps.
 #pragma once
 #include <stddef.h>

@@ -84,12 +84,12 @@ constexpr uint16_t kSvZcd1Hp = static_cast<uint16_t>(SV_EN | SV_HP | ZCD_DIG | Z
 static_assert(kSvZcd1Hp == 0x9c09u, "SV_ZCD1: SV + HP soft volume + ZCD, delay 0x09 (SV_SPO off)");
 
 // Speaker -1.5 dB (nvaudio_conf.xml reg 9), headphone unity 0.0 dB (ALSA 31 -> reg 8).
-// DAC ceilings follow rt5640.c: CUSTOM_DAC_SPK_MAX_VAL_FRIG 150 (-9.375 dB) and CUSTOM_DAC_HP_MAX_VAL 170 (-1.875 dB).
+// DAC ceilings follow rt5640.c: CUSTOM_DAC_SPK_MAX_VAL 148 (-10.125 dB) and CUSTOM_DAC_HP_MAX_VAL 170 (-1.875 dB).
 constexpr uint8_t kHpAnalogMin = 8;
 constexpr uint8_t kHpAnalogMax = 39;
 constexpr uint16_t kSpkVol = (9u << 8u) | 9u;
 constexpr uint16_t kHpVol = static_cast<uint16_t>((static_cast<unsigned>(kHpAnalogMin) << 8u) | kHpAnalogMin);
-constexpr uint16_t kDacSpeaker = 0x9696;
+constexpr uint16_t kDacSpeaker = 0x9494;
 constexpr uint16_t kDacHeadphone = 0xaaaa;
 constexpr uint16_t kMicBoost = 5u << 12u;    // IN1 boost +40 dB (Switchroot UCM2 value 5)
 constexpr uint16_t kAdcDigVolMono = 0x2f80;  // L = 0.0 dB unmuted (47), R = muted
@@ -110,8 +110,16 @@ constexpr RegValue kMicEq[] = {
     {0x0d3, 0x2a20}, {0x1b0, 0x1f68}, {0x1b1, 0x0094}, {0x1b2, 0x1f69},
     {0x1b3, 0x0800}, {0x1b4, 0x0800}, {0x0b1, 0x0040}, {0x0b0, 0xe040},
 };
-// eq_normal_list_nx: disables RT5639 DAC EQ and DRC (Tegra APE OPE1 owns speaker EQ/MBDRC).
+// eq_normal_list_nx: disables the codec EQ and resets DRC between routes.
 constexpr RegValue kEqOff[] = {{0x0b1, 0x0000}, {0x0b0, 0x6000}, {0x0b4, 0x2206}};
+// eq_speakers_list_odin (Switch 2017/2019): LPF, bands, HPF2, pre/post volume, EQ enable, and DRC/AGC.
+constexpr RegValue kSpkEqOdin[] = {
+    {0x1a0, 0xed87}, {0x1a1, 0x0000}, {0x1a2, 0xc5e9}, {0x1a3, 0x1a98}, {0x1a4, 0x1d2c}, {0x1a5, 0xc882},
+    {0x1a6, 0x1c10}, {0x1a7, 0x01f4}, {0x1a8, 0xe904}, {0x1a9, 0x1c10}, {0x1aa, 0x01f4}, {0x1ab, 0xe904},
+    {0x1ac, 0x1c10}, {0x1ad, 0x01f4}, {0x1ae, 0x1c10}, {0x1af, 0x01f4}, {0x1b0, 0x1fb4}, {0x1b1, 0x004b},
+    {0x1b2, 0x1fb4}, {0x1b3, 0x0800}, {0x1b4, 0x0800}, {0x0b1, 0x00c1}, {0x0b0, 0x6041}, {0x0b5, 0x1f80},
+    {0x0b6, 0x0480}, {0x0b4, 0x6b30},
+};
 }  // namespace
 
 void SwitchRT5639::enablePower()
@@ -526,6 +534,7 @@ void SwitchRT5639::speakerRouteUpClassD()
 
 void SwitchRT5639::speakerRouteUpFinish()
 {
+    writeList(kSpkEqOdin);
     update(SPO_L_MIXER, 1u << 12, 0);
     update(SPO_R_MIXER, 1u << 12, 0);
     currentRoute = kRouteSpeaker;
@@ -551,6 +560,7 @@ void SwitchRT5639::speakerRouteDownFinish()
 {
     update(PWR_VOL, P_SV_L | P_SV_R, 0);
     update(PWR_MIXER, P_SM_L | P_SM_R, 0);
+    writeList(kEqOff);
     currentRoute = kRouteNone;
 }
 

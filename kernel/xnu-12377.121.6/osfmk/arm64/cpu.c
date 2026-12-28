@@ -133,13 +133,19 @@ switch_idle_board(void)
 	DTEntry entry;
 	const void *property = NULL;
 	unsigned int size = 0;
-	static const char model[] = "NintendoSwitchOLED";
-	static const char compatible[] = "nintendo,aula";
+	static const char modelOled[] = "NintendoSwitchOLED";
+	static const char modelV2[] = "Nintendo Switch (2019)";
+	static const char compatAula[] = "nintendo,aula";
+	static const char compatModin[] = "nvidia,modin";
+	static const char compatOdin[] = "nvidia,odin";
+	static const char compatIowa[] = "nintendo,iowa";
 	if (SecureDTLookupEntry(NULL, "/", &entry) != kSuccess) {
 		return false;
 	}
 	if (SecureDTGetProperty(entry, "model", &property, &size) == kSuccess &&
-	    property != NULL && size == sizeof(model) && !bcmp(property, model, size)) {
+	    property != NULL &&
+	    ((size == sizeof(modelOled) && !bcmp(property, modelOled, size)) ||
+	     (size == sizeof(modelV2) && !bcmp(property, modelV2, size)))) {
 		return true;
 	}
 	if (SecureDTGetProperty(entry, "compatible", &property, &size) != kSuccess ||
@@ -156,8 +162,11 @@ switch_idle_board(void)
 		if (end == size) {
 			return false;
 		}
-		if (end - at == sizeof(compatible) - 1 &&
-		    !bcmp(bytes + at, compatible, sizeof(compatible) - 1)) {
+		const unsigned int length = end - at;
+		if ((length == sizeof(compatAula) - 1 && !bcmp(bytes + at, compatAula, length)) ||
+		    (length == sizeof(compatModin) - 1 && !bcmp(bytes + at, compatModin, length)) ||
+		    (length == sizeof(compatOdin) - 1 && !bcmp(bytes + at, compatOdin, length)) ||
+		    (length == sizeof(compatIowa) - 1 && !bcmp(bytes + at, compatIowa, length))) {
 			matched = true;
 		}
 		at = end + 1;

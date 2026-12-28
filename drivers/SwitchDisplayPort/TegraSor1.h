@@ -31,7 +31,7 @@ public:
     static constexpr uint8_t kLdo8Off = 4u;
     static constexpr uint32_t kPollIntervalMs = 2;
 
-    // vdd-hdmi-dp (MAX77620 LDO8, 1.0 V), the SOR power partition, SOR1's clock on the safe source and out of reset.
+    // vdd-dp-pad (MAX77620 LDO8, 1.0 V), the SOR power partition, SOR1's clock on the safe source and out of reset.
     bool powerUp(char *why, size_t size);
     // Async power-up after caller enables LDO8 via I2C5: powerUpHardwareBegin -> 1 ms -> powerUpHardwareFinish.
     bool powerUpHardwareBegin(char *why, size_t size);

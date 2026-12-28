@@ -4,7 +4,7 @@
 // The register tables are taken from hekate (github.com/CTCaer/hekate, GPL-2.0-only): bdk/display/di.inl, with the
 // register names of bdk/display/di.h.
 //
-// Cold power-up and power-down of the Switch OLED display pipeline around SC7; see TegraDisplayPower.h.
+// Cold power-up and power-down of the Switch display pipeline around SC7; see TegraDisplayPower.h.
 // Register indices are 32-bit word indices as in hekate bdk/display/di.h (DISPLAY_A, DSI and MIPI_CAL are base + index * 4);
 // CAR, PMC and APB_MISC offsets are bytes (hekate bdk/soc/clock.h, pmc_t210.h, t210.h, pinmux.h). Tables are hekate's
 // bdk/display/di.inl, T210B01 variants, in the same order.
@@ -12,7 +12,9 @@
 #include <IOKit/IOLocks.h>
 #include "../TegraDisplayFlip/SwitchDisplayPriority.h"
 #include "TegraDisplayPower.h"
+#include "TegraLcdPanel.h"
 #include "TegraMipiCal.h"
+#include "TegraPanelId.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "../TegraSMMU/TegraSMMU.h"
@@ -67,6 +69,15 @@ constexpr unsigned kDpdDsiPad = 2, kDpdMipiBiasPad = 3,
 // APB_MISC (bytes): GP_DSI_PAD_CONTROL (T210B01 only), PINMUX_AUX_LCD_RST (pull-down, function 0).
 constexpr uint32_t kGpDsiPadControl = 0xAC0, kPinmuxLcdRst = 0x3000 + 0x204, kPinmuxPullDown = 1u << 2;
 constexpr unsigned kPanelReset = TEGRA_GPIO(V, 2);
+
+// LCD panel supplies and backlight driver pins (hekate display_init): AVDD +5.4 V / -5.4 V enables on the NFC pads and
+// the WLED driver's PWM and enable on the LCD_BL pads. The OLED has none of them.
+constexpr uint32_t kPinmuxNfcEn = 0x3000 + 0x1D0, kPinmuxNfcInt = 0x3000 + 0x1D4;
+constexpr uint32_t kPinmuxLcdBlPwm = 0x3000 + 0x1FC, kPinmuxLcdBlEn = 0x3000 + 0x200;
+constexpr uint32_t kPinmuxTristate = 1u << 4, kPinmuxPwm0 = 1;
+constexpr unsigned kLcdAvddPositive = TEGRA_GPIO(I, 0), kLcdAvddNegative = TEGRA_GPIO(I, 1);
+constexpr unsigned kWledPwm = TEGRA_GPIO(V, 0), kWledEnable = TEGRA_GPIO(V, 1);
+constexpr uint32_t kBtaTimingOled = 0x40103, kBtaTimingLcd = 0x50204;
 
 // DC_CMD_<client>_INCR_SYNCPT_CNTRL's NO_STALL (TRM 24.6.2).
 constexpr uint32_t kSyncptNoStall = 1u << 8;
@@ -452,6 +463,110 @@ void sendLp(const uint32_t *words, unsigned count)
     waitLpTrigger();
 }
 
+template <size_t N> void sendPackets(const tegra_lcd_panel::Packet (&packets)[N])
+{
+    for (const tegra_lcd_panel::Packet &packet : packets)
+        sendLp(packet.words, packet.count);
+}
+
+constexpr uint32_t kExitSleepMode = (0x11u << 8) | 0x05, kEnterSleepMode = (0x10u << 8) | 0x05;
+constexpr uint32_t kSetDisplayOn = (0x29u << 8) | 0x05;
+
+// PANEL_SAM_AMS699VC01 (hekate display_init): sleep out, color mode basic, brightness + dimming control, level 2 unlock,
+// PWM transition 6 frames (ELVSS at offset 7), relock, brightness 0. hekate then sends display on; here the panel goes back
+// to sleep with these registers set, as TegraPanel's power-off leaves it, so the same tegra_panel_power_on() wakes it.
+void oledPanelPrepare()
+{
+    sendLp(kExitSleepMode, 180);
+    sendLp(((0xA0u | 0x03u << 8) << 8) | 0x15);  // MIPI_DCS_PRIV_SM_SET_COLOR_MODE basic
+    sendLp(((0x53u | 0x28u << 8) << 8) | 0x15);  // SET_CONTROL_DISPLAY brightness control | dimming
+    {
+        const uint32_t unlock[] = {0x539, 0x5A5A5AE2, 0x5A};
+        sendLp(unlock, 3);
+    }
+    sendLp(((0xB0u | 7u << 8) << 8) | 0x15);  // MIPI_DCS_PRIV_SM_SET_REG_OFFSET 7
+    sendLp(((0xB1u | 6u << 8) << 8) | 0x15);  // MIPI_DCS_PRIV_SM_SET_ELVSS 6
+    {
+        const uint32_t lock[] = {0x539, 0xA55A5AE2, 0xA5};
+        sendLp(lock, 3);
+    }
+    {
+        const uint32_t brightness[] = {0x339, 0x000051};
+        sendLp(brightness, 2);
+    }
+    IOSleep(5);
+    sendLp(kEnterSleepMode, 120);
+}
+
+// hekate display_init: LCD driver pins pulled down, AVDD channels up and settled, then the WLED driver enabled with its PWM
+// low.
+void lcdSupplyOn()
+{
+    gApbMisc[kPinmuxNfcEn / 4] = kPinmuxPullDown;
+    gApbMisc[kPinmuxNfcInt / 4] = kPinmuxPullDown;
+    gApbMisc[kPinmuxLcdBlPwm / 4] = kPinmuxPullDown;
+    gApbMisc[kPinmuxLcdBlEn / 4] = kPinmuxPullDown;
+    tegra_gpio_output(kLcdAvddPositive, 1);
+    tegra_gpio_output(kLcdAvddNegative, 1);
+    IOSleep(10);
+    tegra_gpio_output(kWledPwm, 0);
+    tegra_gpio_output(kWledEnable, 0);
+    tegra_gpio_output(kWledEnable, 1);
+}
+
+// hekate _display_panel_and_hw_end: AVDD off, the backlight PWM pad handed back to PWM0 for the next owner.
+void lcdSupplyOff()
+{
+    tegra_gpio_output(kLcdAvddPositive, 0);
+    tegra_gpio_output(kLcdAvddNegative, 0);
+    tegra_gpio_special_function(kWledPwm);
+    gApbMisc[kPinmuxLcdBlPwm / 4] = kPinmuxTristate | kPinmuxPullDown | kPinmuxPwm0;
+    IOSleep(10);
+}
+
+// hekate display_init's panel switch for the 6.2" LCDs, in LP mode with the panel out of reset, then display on. The backlight
+// stays off until TegraPanel sets a brightness, so unlike the OLED the panel is left awake.
+void lcdPanelInit(tegra_panel_id::Kind kind)
+{
+    using tegra_panel_id::Kind;
+    switch (kind) {
+    case Kind::kJdi62:
+        sendPackets(tegra_lcd_panel::kJdiInit);
+        sendLp(kExitSleepMode, 180);
+        break;
+    case Kind::kInl62:
+    case Kind::kAuo62:
+        sendLp(kExitSleepMode, 180);
+        sendLp(tegra_lcd_panel::kExtcUnlock, 2);
+        IOSleep(5);
+        sendLp(kind == Kind::kInl62 ? tegra_lcd_panel::kPowerControlInl : tegra_lcd_panel::kPowerControlAuo, 3);
+        IOSleep(5);
+        break;
+    default:
+        panic("TegraDisplay: LCD panel kind %u has no cold init", static_cast<unsigned>(kind));
+    }
+    sendLp(kSetDisplayOn, 20);
+}
+
+// hekate _display_panel_and_hw_end after the display is blanked and DC A stopped: command mode, DSI reset, LP timings, the
+// panel's power-down packets, then sleep in.
+void lcdPanelDown(tegra_panel_id::Kind kind)
+{
+    using tegra_panel_id::Kind;
+    setPlld(3, 20);
+    gDsi[DSI_POWER_CONTROL] = 0;
+    IODelay(10);
+    write(gDsi, kDsiLp);
+    IOSleep(10);
+    if (kind == Kind::kJdi62) {
+        sendPackets(tegra_lcd_panel::kJdiDeinit);
+    } else if (kind == Kind::kAuo62) {
+        sendPackets(tegra_lcd_panel::kAuoDeinit);
+        IOSleep(5);
+    }
+    sendLp(kEnterSleepMode, 50);
+}
+
 bool dcScanningActive()
 {
     const uint32_t access = gDc[DC_CMD_STATE_ACCESS];
@@ -488,11 +603,14 @@ extern "C" uint32_t tegra_display_panel_id(void)
 extern "C" void tegra_display_power_down(void)
 {
     map();
+    const tegra_panel_id::Kind kind = tegra_panel_id::kindOf(tegra_display_panel_id());
     const bool stillScanning = dcScanningActive();
     write(gDc, kDcDisable);
     if (stillScanning || dcScanningActive())
         flushDcMcHotReset();
     switch_sleep_mark(SWITCH_STEP_DISPLAY_DC_OFF);
+    if (tegra_panel_id::isLcd(kind))
+        lcdPanelDown(kind);
     // DSI off (hekate _display_dsi_soft_reset) and its pads powered down, while its clock still runs: a gated block stalls the bus.
     gDsi[DSI_VIDEO_MODE_CONTROL] = 0;
     gDsi[DSI_POWER_CONTROL] = 0;
@@ -500,6 +618,8 @@ extern "C" void tegra_display_power_down(void)
     gDsi[DSI_PAD_CONTROL_0] = kDsiPadsDown;
     tegra_gpio_output(kPanelReset, 0);
     IOSleep(10);
+    if (tegra_panel_id::isLcd(kind))
+        lcdSupplyOff();
     switch_sleep_mark(SWITCH_STEP_DISPLAY_DSI_OFF);
     switch_car_reset_assert(kClkMipiCal);
     switch_car_reset_assert(kClkDsi);
@@ -575,7 +695,11 @@ extern "C" void tegra_display_power_up(void)
         panic("TegraDisplay: DSI pads stay in deep power down: DPD_STATUS %#x DPD2_STATUS %#x",
               switch_pmc_read(IO_DPD_STATUS), switch_pmc_read(IO_DPD2_STATUS));
     }
-    // Panel reset held (the OLED has no LCD AVDD/WLED pins), pad regulators up, T210B01 DSI pad control cleared.
+    const tegra_panel_id::Kind kind = tegra_panel_id::kindOf(tegra_display_panel_id());
+    const bool lcd = tegra_panel_id::isLcd(kind);
+    if (lcd)
+        lcdSupplyOn();
+    // Panel reset held, pad regulators up, T210B01 DSI pad control cleared.
     gApbMisc[kPinmuxLcdRst / 4] = kPinmuxPullDown;
     tegra_gpio_output(kPanelReset, 0);
     gMipiCal[MIPI_CAL_BIAS_PAD_CFG2] = 0;
@@ -594,29 +718,11 @@ extern "C" void tegra_display_power_up(void)
     IOSleep(10);
     tegra_gpio_output(kPanelReset, 1);
     IOSleep(60);
-    gDsi[DSI_BTA_TIMING] = 0x40103;  // Aula device takeover timeout
-    // PANEL_SAM_AMS699VC01 (hekate display_init): sleep out, color mode basic, brightness + dimming control, level 2 unlock,
-    // PWM transition 6 frames (ELVSS at offset 7), relock, brightness 0. hekate then sends display on; here the panel goes back
-    // to sleep with these registers set, as TegraPanel's power-off leaves it, so the same tegra_panel_power_on() wakes it.
-    sendLp((0x11u << 8) | 0x05, 180);            // EXIT_SLEEP_MODE
-    sendLp(((0xA0u | 0x03u << 8) << 8) | 0x15);  // MIPI_DCS_PRIV_SM_SET_COLOR_MODE basic
-    sendLp(((0x53u | 0x28u << 8) << 8) | 0x15);  // SET_CONTROL_DISPLAY brightness control | dimming
-    {
-        const uint32_t unlock[] = {0x539, 0x5A5A5AE2, 0x5A};
-        sendLp(unlock, 3);
-    }
-    sendLp(((0xB0u | 7u << 8) << 8) | 0x15);  // MIPI_DCS_PRIV_SM_SET_REG_OFFSET 7
-    sendLp(((0xB1u | 6u << 8) << 8) | 0x15);  // MIPI_DCS_PRIV_SM_SET_ELVSS 6
-    {
-        const uint32_t lock[] = {0x539, 0xA55A5AE2, 0xA5};
-        sendLp(lock, 3);
-    }
-    {
-        const uint32_t brightness[] = {0x339, 0x000051};
-        sendLp(brightness, 2);
-    }
-    IOSleep(5);
-    sendLp((0x10u << 8) | 0x05, 120);  // ENTER_SLEEP_MODE
+    gDsi[DSI_BTA_TIMING] = lcd ? kBtaTimingLcd : kBtaTimingOled;
+    if (lcd)
+        lcdPanelInit(kind);
+    else
+        oledPanelPrepare();
     // HS: PLLD 468 MHz (DSI bit clock 234 MHz, pixel clock 78 MHz for 60 Hz), video packet sequence, host mode.
     setPlld(1, 24);
     write(gDsi, kDsiVideo);

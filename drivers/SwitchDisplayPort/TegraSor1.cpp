@@ -2,10 +2,10 @@
 // SOR1; see TegraSor1.h. Register sequences: Linux drivers/gpu/drm/tegra/sor.c and sor.h (Copyright (C) 2013 NVIDIA
 // Corporation): tegra_sor_dp_enable/_disable, _power_up_lanes/_power_down_lanes, _dp_precharge, _dp_term_calibrate,
 // _dp_link_apply_training, _dp_link_configure, _apply_config, _mode_set, _attach/_detach/_wakeup/_power_up/_power_down;
-// tegra210_sor1 (crossbar 2 1 0 3 4, identity lane map). Drive tables: the OLED's own (switchroot tegra210b01-fric.dts
+// tegra210_sor1 (crossbar 2 1 0 3 4, identity lane map). Drive tables: the Switch 2019 V2's own (tegra210b01-odin.dts
 // and tegra210-nx-common-disp.dtsi sor1 dp-display lt-data). Clocks: clk-tegra210.c (CLK_SOURCE_SOR1:
 // 31:29 sor1 source, 5 = pll_d2_out0; 15:14 sor1_out, 0 sor_safe, 1 the pad clock), PLL_D2 as pll_d2_params. Supplies:
-// tegra210b01-fric-power-tree.dtsi (vdd-dp-pad = MAX77620 LDO8, 1.0 V, no FPS slot: software owns it), the pad as
+// tegra210b01-modin-power-tree.dtsi (vdd-dp-pad = MAX77620 LDO8, 1.0 V, no FPS slot: software owns it), the pad as
 // upstream's DP SOR (TEGRA_IO_PAD_LVDS, IO_DPD2 bit 25).
 #include "TegraSor1.h"
 

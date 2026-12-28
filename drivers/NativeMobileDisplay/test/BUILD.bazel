@@ -88,6 +88,10 @@ display_header_tests({
     ],
     "switch_window_aperture_test": ["SwitchWindowAperture.h"],
     "tegra_mipi_cal_test": ["TegraMipiCal.h"],
+    "tegra_panel_id_test": [
+        "TegraLcdPanel.h",
+        "TegraPanelId.h",
+    ],
 })
 
 display_test(

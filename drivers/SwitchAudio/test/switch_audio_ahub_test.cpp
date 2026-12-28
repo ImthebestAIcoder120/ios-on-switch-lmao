@@ -392,44 +392,20 @@ TEST_F(AhubTest, MvcLinearRampVolumeMuteAndPeak)
     EXPECT_EQ(gModel.regs[kMvc1Base + kMvcEnable], 0u);
 }
 
-TEST_F(AhubTest, OpeSpeakerDspAndHeadphoneBypass)
+TEST_F(AhubTest, OpeBypassesAudioOnBothRoutes)
 {
     volatile uint8_t *ahub = AhubModel::basePtr();
 
-    ASSERT_TRUE(opeConfigure(ahub, 48000u, false, 2u));
-    EXPECT_EQ(gModel.regs[kOpe1Base + kOpeDir], kOpeDirPeqToMbdrc);
-    EXPECT_EQ(gModel.regs[kPeq1Base + kPeqCfg], kPeqCfgUnbias);
-    EXPECT_EQ(gModel.regs[kMbdrc1Base + kMbdrcCfg], 0u);
-    EXPECT_EQ(gModel.countWrites(kPeq1Base + kPeqRamData), 0u);
-    EXPECT_EQ(gModel.countWrites(kMbdrc1Base + kMbdrcRamData), 0u);
-    EXPECT_EQ(gModel.countWrites(kPeq1Base + 0x04u), 0u);
-
-    for (uint32_t linkRate : {48000u, 44100u}) {
-        gModel.reset();
-        ASSERT_TRUE(opeConfigure(ahub, linkRate, true, 2u)) << linkRate;
-        EXPECT_EQ(gModel.countWrites(kPeq1Base + 0x04u), 0u);
-        EXPECT_EQ(gModel.regs[kPeq1Base + kPeqCfg], (1u << kPeqCfgStagesShift) | kPeqCfgUnbias | kPeqCfgModeActive);
-        EXPECT_EQ(gModel.regs[kMbdrc1Base + kMbdrcCfg], 0u);
-        EXPECT_EQ(gModel.countWrites(kMbdrc1Base + kMbdrcRamData), 0u);
-        EXPECT_EQ(gModel.countWrites(kPeq1Base + kPeqRamData), 8u * kPeqGainWordsPerCh);
-        EXPECT_EQ(gModel.countWrites(kPeq1Base + kPeqShiftData), 8u * kPeqShiftWordsPerCh);
-        ASSERT_EQ(gModel.peqGainRam.words.size(), 8u * kPeqGainWordsPerCh);
-        ASSERT_EQ(gModel.peqShiftRam.words.size(), 8u * kPeqShiftWordsPerCh);
-
-        for (uint32_t ch = 0; ch < 8u; ++ch) {
-            const uint32_t sBase = ch * kPeqShiftWordsPerCh;
-            EXPECT_EQ(gModel.peqShiftRam.words[sBase + 0], 30u);
-            EXPECT_EQ(gModel.peqShiftRam.words[sBase + 1], 30u);
-            EXPECT_EQ(gModel.peqShiftRam.words[sBase + 2], 30u);
-            EXPECT_EQ(gModel.peqShiftRam.words[sBase + 13], 28u);
-
-            const uint32_t gBase = ch * kPeqGainWordsPerCh;
-            EXPECT_EQ(static_cast<int32_t>(gModel.peqGainRam.words[gBase + 0]), 862978048);
-            EXPECT_EQ(static_cast<int32_t>(gModel.peqGainRam.words[gBase + 61]), 1073741824);
-            const int32_t expectedS0B0 = linkRate == 44100u ? 534711769 : 534886875;
-            const int32_t expectedS1B0 = linkRate == 44100u ? 601123097 : 601224974;
-            EXPECT_EQ(static_cast<int32_t>(gModel.peqGainRam.words[gBase + 1]), expectedS0B0);
-            EXPECT_EQ(static_cast<int32_t>(gModel.peqGainRam.words[gBase + 6]), expectedS1B0);
+    for (bool speakerActive : {false, true}) {
+        for (uint32_t linkRate : {48000u, 44100u}) {
+            gModel.reset();
+            ASSERT_TRUE(opeConfigure(ahub, linkRate, speakerActive, 2u)) << linkRate << " " << speakerActive;
+            EXPECT_EQ(gModel.regs[kOpe1Base + kOpeDir], kOpeDirPeqToMbdrc);
+            EXPECT_EQ(gModel.regs[kPeq1Base + kPeqCfg], kPeqCfgUnbias);
+            EXPECT_EQ(gModel.regs[kMbdrc1Base + kMbdrcCfg], 0u);
+            EXPECT_EQ(gModel.countWrites(kPeq1Base + kPeqRamData), 0u);
+            EXPECT_EQ(gModel.countWrites(kMbdrc1Base + kMbdrcRamData), 0u);
+            EXPECT_EQ(gModel.countWrites(kPeq1Base + 0x04u), 0u);
         }
     }
 

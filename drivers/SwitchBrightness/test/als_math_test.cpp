@@ -1,13 +1,13 @@
 // SwitchALSMath.h and SwitchBacklightMath.h, compiled for the Mac, against the references they cite.
 //
 // 1. Lux and gain against a port of CTCaer/switch-l4t-kernel-4.9 drivers/iio/light/bh1730.c (bh1730_get_lux,
-//    bh1730_adjust_gain) with the OLED's calibration (tegra210-nx-sensor.dtsi: integration cycle 38, lux multiplier
-//    3600; tegra210b01-fric.dts: opt-win-coeff, gain-coeff), on a grid of both channels at every gain: lux never below
-//    Linux's and at most 4 above (Linux truncates three times, we once), never a u64 wrap inside a row; the gain step
-//    equal to Linux's except where Linux would step up into a reading over the next gain's fl, and no step up that the
-//    next sample undoes. Row 0's ci is hekate's Aula 30300, not the DT's 7502: every row boundary of Nintendo's Icosa
-//    table (hekate's default) and of the Aula table with 30300 is continuous, and 7502 is not. The scale against the
-//    datasheet's bare sensor (window loss) at a reading logged on the console, for ours and for the Icosa table.
+//    bh1730_adjust_gain) with the Icosa calibration (tegra210-nx-sensor.dtsi: integration cycle 38, lux multiplier 3600,
+//    opt-win-coeff, gain-coeff), on a grid of both channels at every gain: where the last row stays positive lux is
+//    never below Linux's and at most 4 above (Linux truncates three times, we once); in the sliver below rc 1879 where
+//    Icosa's last row has crossed zero Linux wraps in u64 and lux clamps to 0; the gain step is equal to Linux's except
+//    where Linux steps up into a reading over the next gain's fl, and no step up is undone by the next sample. Every row
+//    boundary of the Icosa table is continuous. The scale against the datasheet's bare sensor (window loss) at a
+//    reading logged on the console.
 // 5. Brightness-nits (nits * 65536) onto the panel linearly in luminance, 2047 at lMaxPanel and never below the floor,
 //    which is lMinPanel; the legacy brightness mapping unchanged; the brightness the ramp keeps lands on the same panel
 //    level; a logged auto-brightness ramp's targets on their nearest levels.
@@ -47,28 +47,34 @@ struct Row {
     double rc, cv, ci;
 };
 
-const std::vector<Row> kWindowRows = {{231, 9697, 30300}, {993, 3333, 2778}, {1478, 1621, 1053}, {7500, 81, 10}};
-const std::vector<Row> kDtWindow = {{231, 9697, 7502}, {993, 3333, 2778}, {1478, 1621, 1053}, {7500, 81, 10}};
-const std::vector<Row> kIcosaWindow = {
-    {500, 5002, 7502}, {754, 2250, 2000}, {1029, 1999, 1667}, {1373, 884, 583}, {1879, 309, 165}};  // hekate
+const std::vector<Row> kWindowRows = {{500, 5002, 7502},
+                                      {754, 2250, 2000},
+                                      {1029, 1999, 1667},
+                                      {1373, 884, 583},
+                                      {1879, 309, 165}};  // tegra210-nx-sensor.dtsi
 
 struct Coeff {
     uint64_t cl, fl;
 };
 
-constexpr Coeff kGainCoeff[] = {{2500, 0}, {1600, 7800}, {10, 50000}, {0, 1000}};  // (cl, fl), tegra210b01-fric.dts
+constexpr Coeff kGainCoeff[] = {{2500, 0}, {1600, 7800}, {10, 50000}, {0, 1000}};  // (cl, fl), tegra210-nx-sensor.dtsi
 
-// bh1730_get_lux: u64 arithmetic, three truncating steps.
-uint64_t linuxLux(uint64_t visible, uint64_t ir, unsigned gain)
+// bh1730_get_lux: u64 arithmetic, three truncating steps. Icosa's last row crosses zero before rc 1879; Linux wraps
+// there, which the caller reports through wrapped while lux() returns 0.
+uint64_t linuxLux(uint64_t visible, uint64_t ir, unsigned gain, bool *wrapped = nullptr)
 {
     if (visible == 0)
         return 0;
     uint64_t lux = 0;
     for (const Row &w : kWindowRows) {
         if (1000 * ir / visible < (uint64_t)w.rc) {
-            EXPECT_GE((uint64_t)w.cv * visible, (uint64_t)w.ci * ir)
-                << "Linux would wrap in u64 here: " << visible << " " << ir;
-            lux = (uint64_t)w.cv * visible - (uint64_t)w.ci * ir;
+            const uint64_t cv = (uint64_t)w.cv * visible, ci = (uint64_t)w.ci * ir;
+            if (cv < ci) {
+                if (wrapped)
+                    *wrapped = true;
+                return 0;
+            }
+            lux = cv - ci;
             break;
         }
     }
@@ -181,11 +187,16 @@ TEST(SwitchALSMath, LuxAndGainAgainstBh1730)
                     ++saturatedCases;
                     continue;
                 }
-                const uint64_t reference = linuxLux(v, i, g);
-                EXPECT_TRUE(reference <= ours && ours <= reference + 4)
-                    << g << " " << v << " " << i << ": " << ours << " vs Linux " << reference;
-                if (ours >= reference)
-                    worst = std::max<uint64_t>(worst, ours - reference);
+                bool wrapped = false;
+                const uint64_t reference = linuxLux(v, i, g, &wrapped);
+                if (wrapped) {
+                    EXPECT_EQ(ours, 0u) << g << " " << v << " " << i << ": Linux wraps in u64, lux must clamp to 0";
+                } else {
+                    EXPECT_TRUE(reference <= ours && ours <= reference + 4)
+                        << g << " " << v << " " << i << ": " << ours << " vs Linux " << reference;
+                    if (ours >= reference)
+                        worst = std::max<uint64_t>(worst, ours - reference);
+                }
                 const unsigned stepped = linuxGain(g, v, i);
                 if (stepped > g) {
                     const bool held = std::max(v, i) * kRefGains[stepped] / kRefGains[g] < kGainCoeff[stepped].fl;
@@ -200,25 +211,20 @@ TEST(SwitchALSMath, LuxAndGainAgainstBh1730)
     EXPECT_EQ(rows, 4 * values.size() * values.size());
     EXPECT_EQ(saturatedCases, 4 * (values.size() * values.size() - unclipped * unclipped));
     std::printf("SwitchALS: %zu lux/gain cases match bh1730.c (worst +%llu lux)\n", rows, (unsigned long long)worst);
-    // Spot value: 64x, DATA0 1000, DATA1 100 (ratio 100 < 231, row 0): (9697000 - 3030000) * 100 * 3600 / (64 *
-    // 102600 * 1000) = 365.5; Linux's 6667000 * 100 // 6566400 = 101, * 3600 // 1000 = 363.
-    EXPECT_EQ(linuxLux(1000, 100, 2), 363u);
-    EXPECT_EQ(lux(1000, 100, 2), 365u);
+    // Spot value: 64x, DATA0 1000, DATA1 100 (ratio 100 < 500, row 0): (5002000 - 750200) * 100 * 3600 / (64 *
+    // 102600 * 1000) = 233.1; Linux's 4251800 * 100 // 6566400 = 64, * 3600 // 1000 = 230.
+    EXPECT_EQ(linuxLux(1000, 100, 2), 230u);
+    EXPECT_EQ(lux(1000, 100, 2), 233u);
 }
 
 TEST(SwitchALSMath, WindowTablesAndScale)
 {
-    for (bool join : joins(kIcosaWindow))
-        EXPECT_TRUE(join) << "Icosa";
-    for (bool join : joins(kWindowRows))
-        EXPECT_TRUE(join) << "Aula with ci0 30300";
-    EXPECT_EQ(joins(kDtWindow), (std::vector<bool>{false, true, true})) << "7964 against 2691 at 231";
+    EXPECT_EQ(joins(kWindowRows), (std::vector<bool>{true, true, true, true})) << "Icosa";
     // Scale: a logged uncovered reading, 64x DATA0 372 DATA1 132 (ratio 0.355), against the datasheet's own formula for
     // the bare part (ratio < 0.55: (0.795 DATA0 - 0.859 DATA1) / gain * 102.6 / ITIME ms): the optical window's factor.
     const double bare = (0.795 * 372 - 0.859 * 132) / 64;
-    const double ours = windowLux(kWindowRows, 372, 132) / bare, icosa = windowLux(kIcosaWindow, 372, 132) / bare;
+    const double ours = windowLux(kWindowRows, 372, 132) / bare;
     EXPECT_TRUE(16.6 < ours && ours < 17.0) << ours;
-    EXPECT_TRUE(16.6 < icosa && icosa < 17.0) << icosa;
     EXPECT_EQ(switch_als::lux(372, 132, 2), 47u) << "r7r logged lux 47 for ch0 372 ch1 132 at 64x";
 }
 
@@ -325,12 +331,12 @@ struct Event {
     unsigned value, gain;
 };
 
-// Counts the part gives for `lux` at a DATA1/DATA0 ratio of 0.37 (row 1), clipped at the ADC's top.
+// Counts the part gives for `lux` at a DATA1/DATA0 ratio of 0.37 (row 0), clipped at the ADC's top.
 void counts(double lux, unsigned gain, unsigned &visible, unsigned &ir)
 {
     using namespace switch_als;
     const double v =
-        lux * kGainFactor[gain] * kIntegrationUS * 1000.0 / ((3333 - 2778 * 0.37) * 100.0 * kLuxMultiplier);
+        lux * kGainFactor[gain] * kIntegrationUS * 1000.0 / ((5002 - 7502 * 0.37) * 100.0 * kLuxMultiplier);
     visible = v > 65535 ? 65535 : (unsigned)v;
     const double i = v * 0.37;
     ir = i > 65535 ? 65535 : (unsigned)i;

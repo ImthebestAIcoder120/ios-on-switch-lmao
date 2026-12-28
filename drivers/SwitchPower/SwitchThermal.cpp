@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Thermal safety for the Nintendo Switch OLED (T210B01, "Aula"): SoC and PCB temperature from the
+// Thermal safety for the Nintendo Switch (T210B01, Mariko: Switch 2019 V2 "Iowa/Modin"): SoC and PCB temperature from the
 // TMP451 on I2C1 and the fan on PWM1, on this service's own work loop. The fan curve is evaluated
 // when the TMP451 ALERT line fires (temperature left the window programmed around the current fan
 // level and the DFLL's limits) and whenever SOC_THERM's CPU, GPU or PLLX group moves a degree
@@ -29,12 +29,14 @@
 //     enable on GPIO PA5 (pinmux SATA_LED_ACTIVE), fan PWM on PWM1 (0x7000A010) through pin
 //     LCD_GPIO2 / PV4 in SFIO mode. Inverted: the duty field (bits 24:16, 256 = always high) is the
 //     time the line is high, and high stops the fan. Hekate enables the PWM clock for the fan only
-//     on Aula (no PWM backlight there): CLK_M / 3 = 6.4 MHz, so 25 kHz with PFM 0. The regulator
-//     stays on (it also feeds the Joy-Con rails); a stopped fan is PWM always-high, as in hekate.
-//     The fan has no interrupt of its own (tachometer on PS7 is not used).
+//     on Aula (no PWM backlight there): CLK_M / 3 = 6.4 MHz, so 25 kHz with PFM 0. On the LCD
+//     boards, including Switch 2019 V2, the backlight uses PWM0 of the same clocked block, so the
+//     fan setup leaves the block's clock, source and reset state alone when they already match.
+//     The regulator stays on (it also feeds the Joy-Con rails); a stopped fan is PWM always-high,
+//     as in hekate. The fan has no interrupt of its own (tachometer on PS7 is not used).
 //   * Curve: L4T thermal-fan-est (CTCaer switch-l4t-kernel-nvidia drivers/misc/therm_tskin_fan_est.c)
-//     with the OLED's coefficients and profiles (switchroot tegra210b01-fric.dts, hysteresis from
-//     tegra210b01-nx-common.dtsi): skin = max over {SoC, PCB} of (T * a + b * 1000) / 10000 + 500
+//     with the Switch 2019 V2 (Modin) coefficients and profiles (switchroot tegra210b01-nx-common.dtsi):
+//     skin = max over {SoC, PCB} of (T * a + b * 1000) / 10000 + 500
 //     (m C); the trip level rises when skin reaches a trip and falls below trip - hysteresis; the
 //     fan gets the pwm-fan active_pwm of that level, out of active_pwm_max 256. Console is L4T's
 //     default profile, the one used; Handheld is its quieter-skin, louder-fan one.
@@ -667,7 +669,7 @@ void SwitchThermal::gpioMasked(uint32_t port, uint32_t reg, unsigned pin, bool v
 void SwitchThermal::fanPowerOn()
 {
     // The PWM block must be clocked and out of reset before its registers are touched. Left alone
-    // if something already runs it (hekate's Nyx enables it and keeps it on after its fan stops).
+    // if something already runs it (the LCD backlight on PWM0, or hekate's Nyx after its fan stops).
     if (!(switch_mmio_read32(car, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(car, RST_DEVICES_L) & kPwmClock) ||
         switch_mmio_read32(car, CLK_SOURCE_PWM) != kPwmSource) {
         switch_mmio_write32(car, RST_DEV_L_SET, kPwmClock);

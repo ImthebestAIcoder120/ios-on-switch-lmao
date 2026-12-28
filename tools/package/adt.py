@@ -1,4 +1,4 @@
-"""adt.py SEED_HEX OUT: the native OLED board's ADT for the full-RAM root-boot profile.
+"""adt.py SEED_HEX OUT: the native Switch 2019 V2 (Mariko) board's ADT for the full-RAM root-boot profile.
 
 native_oled_adt.generate_adt makes it. Its only nondeterminism, the /chosen/random-seed, is pinned (//boot:adt), so the
 result is the same on every build; the loader mixes a per-boot seed into it (boot/loader/seed.h).

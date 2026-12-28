@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Brightness and power of the Switch OLED's Samsung AMS699VC01 panel (hekate panel ID 0x2050) through MIPI DCS commands
-// on DSI A, sent while the display controller scans out.
+// Brightness and power of the Switch's 720p panels (hekate panel IDs): the OLED's Samsung AMS699VC01 (0x2050) through
+// MIPI DCS commands on DSI A, and the 6.2" LCDs (JDI, INL, AUO) through DCS power commands and the PWM0 WLED backlight,
+// sent while the display controller scans out.
 //
-// The panel has no PWM backlight: brightness is DCS SET_DISPLAY_BRIGHTNESS (0x51) with a 2-byte big-endian value,
+// The OLED panel has no PWM backlight: brightness is DCS SET_DISPLAY_BRIGHTNESS (0x51) with a 2-byte big-endian value,
 // 0 (off) .. 2047 (hekate di.h PANEL_SM_BL_CANDELA_MAX; di.c _display_dsi_backlight_brightness converts its 0..255 duty as
-// duty * 2047 / 255). The panel is in video mode once hekate's display_init() has run, so a command packet rides the video
+// duty * 2047 / 255). The LCDs use hekate's 0..255 PWM duty on PWM0 (LCD_BL_PWM, PV0), scaled onto the same 0..2047
+// brightness range. The panel is in video mode once hekate's display_init() has run, so a command packet rides the video
 // stream: hekate display_dsi_vblank_write() (enable command packets in video on line 4, wait for a frame end, queue the
 // packet, wait for the next frame end, reset the DSI syncpoint block, return to plain video). Every DSI write of that
 // sequence is made at a fixed offset after a DC A frame end, in primary interrupt context (the frame-end filter or a
-// timer callout), as hekate makes them; a command takes four frames (67 ms). TegraPanel.cpp has the steps and the timing.
+// timer callout), as hekate makes them; a command takes four frames (67 ms), except the LCD brightness path, which writes
+// the PWM register directly. TegraPanel.cpp has the steps and the timing.
 //
 // Frame ends come only from the display controller's interrupt (DC A, GIC SPI 73 = INTID 105), which the display driver
 // owns (NativeLegacyDisplay's vblank source); its interrupt filter calls tegra_panel_frame_end_filter() for every
@@ -30,34 +33,36 @@ extern "C" {
 
 typedef void (*tegra_panel_callback)(void *ctx, int result);
 
-// Sets the panel brightness, 0..TEGRA_PANEL_BRIGHTNESS_MAX (clamped). The first call after start or wake also sends DCS
-// 0x53 (brightness control + dimming, 0x28), as hekate's and L4T's panel init do. Level 0 turns the emission off but
-// keeps the panel on.
+// Sets the panel brightness, 0..TEGRA_PANEL_BRIGHTNESS_MAX (clamped). On the OLED the first call after start or wake also
+// sends DCS 0x53 (brightness control + dimming, 0x28), as hekate's and L4T's panel init do; on the LCDs it writes PWM0.
+// Level 0 turns the emission off but keeps the panel on.
 int tegra_panel_set_brightness(unsigned level);
 // Non-blocking brightness commit: returns 0 once queued and invokes `complete(ctx, 0 or -1)` off primary IRQ and off
 // TegraPanel's locks when committed; returns non-zero without invoking `complete` if busy or the display is not running.
 int tegra_panel_set_brightness_async(unsigned level, tegra_panel_callback complete, void *ctx);
 
-// Panel off, the switchroot L4T suspend sequence for this panel (panel-s-720p-7-0.dtsi nvidia,dsi-suspend-cmd), after
-// hekate's dimming wait: brightness 0, 100 ms, DCS SET_DISPLAY_OFF (0x28), 40 ms, ENTER_SLEEP_MODE (0x10), 120 ms. The
-// DC must still be scanning out (the commands ride its stream); stop it only afterwards. About 0.5 s.
+// Panel off: on the OLED the switchroot L4T suspend sequence (panel-s-720p-7-0.dtsi nvidia,dsi-suspend-cmd) after
+// hekate's dimming wait, brightness 0, 100 ms, DCS SET_DISPLAY_OFF (0x28), 40 ms, ENTER_SLEEP_MODE (0x10), 120 ms; on the
+// LCDs brightness 0, display off, 40 ms, sleep in, 50 ms. The DC must still be scanning out (the commands ride its stream);
+// stop it only afterwards. About 0.5 s.
 int tegra_panel_power_off(void);
 // Non-panicking shutdown variant: bounded lock wait and returns -1 if DC A frame ends stop or never arrive.
 int tegra_panel_shutdown_off(void);
 
 // Panel on after tegra_panel_power_off(), once the DC scans out again: one frame end (proves the DC restarted),
-// EXIT_SLEEP_MODE (0x11), 180 ms (L4T nvidia,dsi-init-cmd), brightness control 0x53, SET_DISPLAY_ON (0x29), 20 ms, then
-// the brightness: `level` if >= 0, else the last level set (or the boot chain's). The panel keeps its other registers in
-// sleep mode (it is not reset), so L4T's level-2 register writes are not repeated. About 0.5 s.
+// EXIT_SLEEP_MODE (0x11), 180 ms (L4T nvidia,dsi-init-cmd), on the OLED brightness control 0x53, then
+// SET_DISPLAY_ON (0x29), 20 ms, then the brightness: `level` if >= 0, else the last level set (or the boot chain's). On the
+// LCDs the WLED PWM restarts after the display-on delay. The panel keeps its other registers in sleep mode (it is not
+// reset), so L4T's level-2 register writes are not repeated. About 0.5 s.
 int tegra_panel_power_on(int level);
 
 // True: TegraPanel takes native_legacy_frame_end_hold for each command and nothing else of SwitchBrightness needs DC A
 // frame ends, so the display may mask FRAME_END while it has no holder. Any context.
 bool tegra_panel_holds_frame_end(void);
 
-// The level the boot chain left, from DC_COM_SCRATCH_REGISTER_B where hekate keeps its 0..255 duty (di.h
-// DC_DCS_BACKLIGHT_LEVEL), scaled to 0..TEGRA_PANEL_BRIGHTNESS_MAX; -1 if the display is not running or the register
-// holds no plausible value.
+// The level the boot chain left: on the OLED from DC_COM_SCRATCH_REGISTER_B where hekate keeps its 0..255 duty (di.h
+// DC_DCS_BACKLIGHT_LEVEL), on the LCDs from PWM0's duty register, scaled to 0..TEGRA_PANEL_BRIGHTNESS_MAX; -1 if the
+// display is not running, the PWM is gated, or the value is not plausible.
 int tegra_panel_boot_brightness(void);
 
 // The panel level last sent, 0..TEGRA_PANEL_BRIGHTNESS_MAX, or -1 before the first; any context (SwitchALS's stats).

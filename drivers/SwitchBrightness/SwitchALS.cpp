@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The Switch OLED's ambient light sensor (ROHM BH1730FVC on I2C2 0x29) as iPadOS CoreBrightness's ALS.
+// The Switch's ambient light sensor (ROHM BH1730FVC on I2C2 0x29) as iPadOS CoreBrightness's ALS.
 //
 // All I2C2 transfers run asynchronously through TegraI2C's per-bus submission queue; first-time I2C2 init and
 // give-up diagnostics (I2C5 PMIC supply readout + debug I2C2 bus scan) run off this work loop on thread calls; and

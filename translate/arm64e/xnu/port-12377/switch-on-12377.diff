@@ -3989,7 +3989,7 @@ diff -uN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 diff -uN a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -115,6 +115,70 @@
+@@ -115,6 +115,79 @@
  //  1 : normal
  //  2 : overhead simulation (delay & flags)
  TUNABLE(unsigned int, wfi, "wfi", 1);
@@ -4009,13 +4009,19 @@ diff -uN a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +	DTEntry entry;
 +	const void *property = NULL;
 +	unsigned int size = 0;
-+	static const char model[] = "NintendoSwitchOLED";
-+	static const char compatible[] = "nintendo,aula";
++	static const char modelOled[] = "NintendoSwitchOLED";
++	static const char modelV2[] = "Nintendo Switch (2019)";
++	static const char compatAula[] = "nintendo,aula";
++	static const char compatModin[] = "nvidia,modin";
++	static const char compatOdin[] = "nvidia,odin";
++	static const char compatIowa[] = "nintendo,iowa";
 +	if (SecureDTLookupEntry(NULL, "/", &entry) != kSuccess) {
 +		return false;
 +	}
 +	if (SecureDTGetProperty(entry, "model", &property, &size) == kSuccess &&
-+	    property != NULL && size == sizeof(model) && !bcmp(property, model, size)) {
++	    property != NULL &&
++	    ((size == sizeof(modelOled) && !bcmp(property, modelOled, size)) ||
++	     (size == sizeof(modelV2) && !bcmp(property, modelV2, size)))) {
 +		return true;
 +	}
 +	if (SecureDTGetProperty(entry, "compatible", &property, &size) != kSuccess ||
@@ -4032,8 +4038,11 @@ diff -uN a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +		if (end == size) {
 +			return false;
 +		}
-+		if (end - at == sizeof(compatible) - 1 &&
-+		    !bcmp(bytes + at, compatible, sizeof(compatible) - 1)) {
++		const unsigned int length = end - at;
++		if ((length == sizeof(compatAula) - 1 && !bcmp(bytes + at, compatAula, length)) ||
++		    (length == sizeof(compatModin) - 1 && !bcmp(bytes + at, compatModin, length)) ||
++		    (length == sizeof(compatOdin) - 1 && !bcmp(bytes + at, compatOdin, length)) ||
++		    (length == sizeof(compatIowa) - 1 && !bcmp(bytes + at, compatIowa, length))) {
 +			matched = true;
 +		}
 +		at = end + 1;
@@ -4060,7 +4069,7 @@ diff -uN a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #if DEVELOPMENT || DEBUG
  
  // wfi_flags
-@@ -587,7 +651,14 @@
+@@ -587,7 +660,14 @@
  
  	if (wfi) {
  #if !defined(APPLE_ARM64_ARCH_FAMILY)
@@ -4076,7 +4085,7 @@ diff -uN a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #endif
  
  #if HAS_MTE
-@@ -874,7 +945,24 @@
+@@ -874,7 +954,24 @@
  	__builtin_arm_dmb(DMB_ISH); // Ensure prior stores to cpu data are visible
  	CpuDataEntries[cpu].cpu_data_vaddr = cpu_data_ptr;
  	CpuDataEntries[cpu].cpu_data_paddr = (void *)ml_vtophys((vm_offset_t)cpu_data_ptr);
@@ -4101,7 +4110,7 @@ diff -uN a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if defined(KERNEL_INTEGRITY_CTRR)
  /* Hibernation needs to reset this state, so data and text are in the hib segment;
-@@ -1172,6 +1260,13 @@
+@@ -1172,6 +1269,13 @@
  		uint32_t        production = 1;
  		DTEntry         entry;
  

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// DCS commands to the Switch OLED panel while the display controller scans out; see TegraPanel.h.
+// DCS commands to the panel while the display controller scans out; see TegraPanel.h. The LCDs' brightness and backlight
+// power use the WLED driver's PWM0 through the panel's pinmux pad directly.
 // DC and DSI offsets are 32-bit word indices as in hekate bdk/display/di.h (DISPLAY_A(off) is 0x54200000 + off * 4,
 // DSI(off) is 0x54300000 + off * 4); the packet sequence is hekate di.c display_dsi_vblank_write(), the panel commands
 // are hekate's PANEL_SAM_AMS699VC01 paths and switchroot L4T's panel-s-720p-7-0.dtsi (init and suspend command lists).
 //
 // Timing. Every DSI write of a command packet is made at a fixed offset after a DC A FRAME_END in primary interrupt
 // context (tegra_panel_frame_end_filter or gStepTimer, SYS_CRITICAL). Multi-command sequences and their post-command
-// settle delays (100/40/120/180/20 ms) advance asynchronously on gSeqCall / gWatchdogCall without holding gSeqLock
+// settle delays (100/40/120/180/50/20 ms) advance asynchronously on gSeqCall / gWatchdogCall without holding gSeqLock
 // across frame waits or delays.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -19,6 +20,9 @@ extern "C" {
 }
 #include <pexpert/pexpert.h>
 #include "../ArmGIC/SwitchInterrupts.h"
+#include "../NativeMobileDisplay/TegraDisplayPower.h"
+#include "../NativeMobileDisplay/TegraPanelId.h"
+#include "../TegraGPIO/TegraGPIO.h"
 #include "SwitchBrightness.h"
 #include "TegraPanel.h"
 #include "TegraPanelSteps.h"
@@ -49,6 +53,23 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kDisp1 = 1u << 27, kDsiClock = 1u << 16;
+
+// The LCD models' backlight: the WLED driver's PWM block (hekate display_backlight_pwm_init, 25 kHz from CLK_M / 3), duty
+// 0 to 255 in bits 23:16 of PWM_CSR_0, on the LCD_BL_PWM pad. CAR offsets are bytes; the PWM clock is L17.
+constexpr vm_offset_t kPwmPA = 0x7000A000, kPinmuxPA = 0x70003000;
+
+enum : uint32_t {
+    RST_DEV_L_SET = 0x300,
+    RST_DEV_L_CLR = 0x304,
+    CLK_ENB_L_SET = 0x320,
+    CLK_ENB_L_CLR = 0x324,
+    CLK_SOURCE_PWM = 0x110,
+};
+
+constexpr uint32_t kPwmClock = 1u << 17, kPwmClockSource = (6u << 29) | 4;
+constexpr uint32_t kPwmEnable = 1u << 31, kPwmDutyShift = 16, kPwmDutyMax = 255;
+constexpr uint32_t kPinmuxLcdBlPwm = 0x1FC, kPinmuxFunctionMask = 3, kPinmuxTristate = 1u << 4, kPinmuxPwm0 = 1;
+constexpr unsigned kWledPwmGpio = TEGRA_GPIO(V, 0);
 
 enum : uint32_t {
     DC_CMD_DISPLAY_COMMAND = 0x32,
@@ -145,8 +166,11 @@ bool gShuttingDown = false;
 
 Sequence gSeq = {};
 volatile uint8_t *gCar = nullptr;
-SwitchMMIOWords gDc, gDsi;
+SwitchMMIOWords gDc, gDsi, gPwm, gPinmux;
 bool gControlSent = false, gHaveLevel = false;
+bool gPwmStarted = false;
+bool gKindKnown = false;
+tegra_panel_id::Kind gKind;
 unsigned gLevel = 0;
 bool gLateResetLogged = false, gLineBufferLogged = false;
 
@@ -247,10 +271,85 @@ bool displayRunning()
            ((gDc[DC_CMD_DISPLAY_COMMAND] & kDisplayModeMask) != 0u);
 }
 
+tegra_panel_id::Kind panelKind()
+{
+    if (!__atomic_load_n(&gKindKnown, __ATOMIC_ACQUIRE)) {
+        gKind = tegra_panel_id::kindOf(tegra_display_panel_id());
+        __atomic_store_n(&gKindKnown, true, __ATOMIC_RELEASE);
+    }
+    return gKind;
+}
+
+bool isLcd()
+{
+    return tegra_panel_id::isLcd(panelKind());
+}
+
+// Under gSeqLock. The PWM block's state is lost across SC7, so the first brightness after a power-off starts it again as
+// hekate display_backlight_pwm_init does: clock source, 25 kHz, pad on PWM0.
+void startPwm()
+{
+    if (gPwmStarted)
+        return;
+    if (!gPwm)
+        gPwm = SwitchMMIOWords(switch_mmio_map(kPwmPA, 0x100));
+    if (!gPinmux)
+        gPinmux = SwitchMMIOWords(switch_mmio_map(kPinmuxPA, 0x1000));
+    if (!gCar)
+        gCar = switch_mmio_map(kCarPA, 0x1000);
+    if (!gPwm || !gPinmux || !gCar)
+        panic("TegraPanel: cannot map the backlight PWM");
+    // SwitchThermal's fan is PWM1 of the same block and clock: a reset here would drop its duty, so only a block that is not
+    // running is started.
+    if (!(switch_mmio_read32(gCar, CLK_OUT_ENB_L) & kPwmClock) ||
+        (switch_mmio_read32(gCar, RST_DEVICES_L) & kPwmClock)) {
+        switch_mmio_write32(gCar, RST_DEV_L_SET, kPwmClock);
+        switch_mmio_write32(gCar, CLK_ENB_L_CLR, kPwmClock);
+        switch_mmio_write32(gCar, CLK_SOURCE_PWM, kPwmClockSource);
+        switch_mmio_write32(gCar, CLK_ENB_L_SET, kPwmClock);
+        IODelay(2);
+        switch_mmio_write32(gCar, RST_DEV_L_CLR, kPwmClock);
+        (void)switch_mmio_read32(gCar, RST_DEVICES_L);
+    }
+    gPwm[0] = kPwmEnable;
+    gPinmux[kPinmuxLcdBlPwm / 4] =
+        (gPinmux[kPinmuxLcdBlPwm / 4] & ~(kPinmuxFunctionMask | kPinmuxTristate)) | kPinmuxPwm0;
+    IODelay(2);
+    tegra_gpio_special_function(kWledPwmGpio);
+    gPwmStarted = true;
+}
+
+// Under gSeqLock.
+int setPwmLevel(unsigned level)
+{
+    startPwm();
+    const uint32_t duty = level * kPwmDutyMax / TEGRA_PANEL_BRIGHTNESS_MAX;
+    gPwm[0] = kPwmEnable | (duty << kPwmDutyShift);
+    return 0;
+}
+
+// Under gSeqLock. The duty hekate left on the LCD models' PWM, read only while the PWM clock runs: a gated block stalls
+// the bus.
+int lcdBootLevelLocked()
+{
+    if (!gCar)
+        return -1;
+    if (!(switch_mmio_read32(gCar, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(gCar, RST_DEVICES_L) & kPwmClock))
+        return -1;
+    if (!gPwm)
+        gPwm = SwitchMMIOWords(switch_mmio_map(kPwmPA, 0x100));
+    if (!gPwm)
+        return -1;
+    const uint32_t duty = (gPwm[0] >> kPwmDutyShift) & kPwmDutyMax;
+    return duty ? static_cast<int>(duty * TEGRA_PANEL_BRIGHTNESS_MAX / kPwmDutyMax) : -1;
+}
+
 int bootLevelLocked()
 {
     if (!displayRunning())
         return -1;
+    if (isLcd())
+        return lcdBootLevelLocked();
     const uint32_t duty = gDc[DC_COM_SCRATCH_REGISTER_B];
     if (!duty || duty > 255)
         return -1;
@@ -659,6 +758,14 @@ extern "C" int tegra_panel_set_brightness_async(unsigned level, tegra_panel_call
         IOLockUnlock(seqLock);
         return -1;
     }
+    if (isLcd()) {
+        setPwmLevel(level);
+        publishLevel(level);
+        IOLockUnlock(seqLock);
+        if (complete)
+            complete(ctx, 0);
+        return 0;
+    }
     prepareBrightnessLocked(level);
     gSeq.syncWait = nullptr;
     gSeq.complete = complete;
@@ -672,6 +779,22 @@ extern "C" int tegra_panel_set_brightness(unsigned level)
 {
     if (level > TEGRA_PANEL_BRIGHTNESS_MAX)
         level = TEGRA_PANEL_BRIGHTNESS_MAX;
+    if (isLcd()) {
+        IOLock *seqLock = ensureSeqLock();
+        if (!seqLock || !ensureCmdLock())
+            return -1;
+        IOLockLock(seqLock);
+        while (gSeq.active && !gShuttingDown)
+            IOLockSleep(seqLock, &gSeqIdleEvent, THREAD_UNINT);
+        if (gShuttingDown || !displayRunning()) {
+            IOLockUnlock(seqLock);
+            return -1;
+        }
+        setPwmLevel(level);
+        publishLevel(level);
+        IOLockUnlock(seqLock);
+        return 0;
+    }
     return runSync([level] {
         if (!displayRunning())
             return false;
@@ -682,7 +805,8 @@ extern "C" int tegra_panel_set_brightness(unsigned level)
 
 extern "C" int tegra_panel_power_off(void)
 {
-    return runSync([] {
+    const bool lcd = isLcd();
+    const int result = runSync([lcd] {
         if (!displayRunning())
             return false;
         if (!__atomic_load_n(&gHaveLevel, __ATOMIC_ACQUIRE)) {
@@ -690,18 +814,35 @@ extern "C" int tegra_panel_power_off(void)
             if (boot >= 0)
                 publishLevel(static_cast<unsigned>(boot));
         }
-        gSeq.steps[0] = makeBrightnessStep(0, 100);
-        gSeq.steps[1] = makeShortStep(kDisplayOff, 40, "display off");
-        gSeq.steps[2] = makeShortStep(kEnterSleep, 120, "sleep in", true);
-        gSeq.stepCount = 3;
+        unsigned n = 0;
+        if (lcd) {
+            setPwmLevel(0);
+            gSeq.steps[n++] = makeShortStep(kDisplayOff, 40, "display off");
+            gSeq.steps[n++] = makeShortStep(kEnterSleep, 50, "sleep in", true);
+        } else {
+            gSeq.steps[n++] = makeBrightnessStep(0, 100);
+            gSeq.steps[n++] = makeShortStep(kDisplayOff, 40, "display off");
+            gSeq.steps[n++] = makeShortStep(kEnterSleep, 120, "sleep in", true);
+        }
+        gSeq.stepCount = n;
         gSeq.panicOnLoss = true;
         gSeq.commitLevel = false;
         return true;
     });
+    if (lcd) {
+        IOLock *seqLock = ensureSeqLock();
+        if (seqLock) {
+            IOLockLock(seqLock);
+            gPwmStarted = false;
+            IOLockUnlock(seqLock);
+        }
+    }
+    return result;
 }
 
 extern "C" int tegra_panel_shutdown_off(void)
 {
+    const bool lcd = isLcd();
     IOLock *seqLock = ensureSeqLock();
     if (!seqLock || !ensureCmdLock())
         return -1;
@@ -736,10 +877,17 @@ extern "C" int tegra_panel_shutdown_off(void)
         IOLockUnlock(seqLock);
         return -1;
     }
-    gSeq.steps[0] = makeBrightnessStep(0, 100);
-    gSeq.steps[1] = makeShortStep(kDisplayOff, 40, "display off");
-    gSeq.steps[2] = makeShortStep(kEnterSleep, 120, "sleep in", true);
-    gSeq.stepCount = 3;
+    unsigned n = 0;
+    if (lcd) {
+        setPwmLevel(0);
+        gSeq.steps[n++] = makeShortStep(kDisplayOff, 40, "display off");
+        gSeq.steps[n++] = makeShortStep(kEnterSleep, 50, "sleep in", true);
+    } else {
+        gSeq.steps[n++] = makeBrightnessStep(0, 100);
+        gSeq.steps[n++] = makeShortStep(kDisplayOff, 40, "display off");
+        gSeq.steps[n++] = makeShortStep(kEnterSleep, 120, "sleep in", true);
+    }
+    gSeq.stepCount = n;
     gSeq.panicOnLoss = false;
     gSeq.commitLevel = false;
     gSeq.syncWait = &wait;
@@ -768,6 +916,8 @@ extern "C" int tegra_panel_shutdown_off(void)
         }
     }
     const int result = wait.result;
+    if (lcd)
+        gPwmStarted = false;
     thread_call_t watchdog = gWatchdogCall;
     thread_call_t seq = gSeqCall;
     IOLockUnlock(seqLock);
@@ -779,10 +929,12 @@ extern "C" int tegra_panel_shutdown_off(void)
 
 extern "C" int tegra_panel_power_on(int level)
 {
-    return runSync([level] {
+    const bool lcd = isLcd();
+    unsigned target = TEGRA_PANEL_BRIGHTNESS_MAX / 2;
+    const int result = runSync([lcd, level, &target] {
         if (!displayRunning())
             return false;
-        unsigned target = TEGRA_PANEL_BRIGHTNESS_MAX / 2;
+        target = TEGRA_PANEL_BRIGHTNESS_MAX / 2;
         if (level >= 0) {
             target = static_cast<unsigned>(level);
         } else if (__atomic_load_n(&gHaveLevel, __ATOMIC_ACQUIRE)) {
@@ -790,18 +942,31 @@ extern "C" int tegra_panel_power_on(int level)
         }
         if (target > TEGRA_PANEL_BRIGHTNESS_MAX)
             target = TEGRA_PANEL_BRIGHTNESS_MAX;
-        gSeq.steps[0] = {{0, 0}, 0, 0, "scanout restart", false, false};
-        gSeq.steps[1] = makeShortStep(kExitSleep, 180, "sleep out");
-        gSeq.steps[2] =
-            makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0, "brightness control", true);
-        gSeq.steps[3] = makeShortStep(kDisplayOn, 20, "display on");
-        gSeq.steps[4] = makeBrightnessStep(target, 0);
-        gSeq.stepCount = 5;
+        unsigned n = 0;
+        gSeq.steps[n++] = {{0, 0}, 0, 0, "scanout restart", false, false};
+        gSeq.steps[n++] = makeShortStep(kExitSleep, 180, "sleep out");
+        if (!lcd)
+            gSeq.steps[n++] = makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0,
+                                                 "brightness control", true);
+        gSeq.steps[n++] = makeShortStep(kDisplayOn, 20, "display on");
+        if (!lcd)
+            gSeq.steps[n++] = makeBrightnessStep(target, 0);
+        gSeq.stepCount = n;
         gSeq.panicOnLoss = true;
-        gSeq.commitLevel = true;
+        gSeq.commitLevel = !lcd;
         gSeq.targetLevel = target;
         return true;
     });
+    if (result != 0 || !lcd)
+        return result;
+    IOLock *seqLock = ensureSeqLock();
+    if (!seqLock)
+        return -1;
+    IOLockLock(seqLock);
+    setPwmLevel(target);
+    publishLevel(target);
+    IOLockUnlock(seqLock);
+    return 0;
 }
 
 extern "C" int tegra_panel_boot_brightness(void)
