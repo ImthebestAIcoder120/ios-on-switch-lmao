@@ -1,0 +1,41 @@
+workflows:
+  mariko-v2-debug:
+    name: Mariko V2 debug build
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: Build boot files and GPU driver
+        script: |
+          set -euo pipefail
+          export DEVELOPER_DIR="/Applications/Xcode-27.2.app/Contents/Developer"
+          build="$(sed -n 's/^    "build": "\(.*\)",$/\1/p' bazel/host/xcode.bzl)"
+          [ -n "$build" ] || { echo "bazel/host/xcode.bzl's XCODE_PINS has no build line this step can read."; exit 1; }
+          actual="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' /Applications/Xcode-27.2.app/Contents/version.plist)"
+          [ "$actual" = "$build" ] || { echo "Xcode build is $actual, expected $build."; exit 1; }
+          mkdir -p "$HOME/bin"
+          curl -fsSL -o "$HOME/bin/bazelisk" https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-darwin-arm64
+          chmod +x "$HOME/bin/bazelisk"
+          export PATH="$HOME/bin:$PATH"
+          xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          bazelisk build --show_progress_rate_limit=30 //:boot //:gpu
+      - name: Collect outputs
+        script: |
+          set -euo pipefail
+          rm -rf /tmp/dist
+          mkdir -p /tmp/dist
+          "$HOME/bin/bazelisk" cquery --output=files //:boot //:gpu | sort -u > /tmp/files.txt
+          while IFS= read -r f; do
+            if [ -e "$f" ]; then
+              cp -R "$f" /tmp/dist/
+            fi
+          done < /tmp/files.txt
+          cd /tmp/dist
+          shasum -a 256 -- * > SHA256SUMS
+          tar -czf /tmp/mariko-v2-debug-boot-gpu.tar.gz -C /tmp/dist .
+          shasum -a 256 /tmp/mariko-v2-debug-boot-gpu.tar.gz > /tmp/SHA256SUMS
+          cat /tmp/SHA256SUMS
+    artifacts:
+      - /tmp/mariko-v2-debug-boot-gpu.tar.gz
+      - /tmp/SHA256SUMS
