@@ -1,0 +1,62 @@
+version: 2.1
+
+jobs:
+  build:
+    macos:
+      xcode: 27.2.0
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run:
+          name: Select the pinned Xcode
+          command: |
+            build="$(sed -n 's/^    "build": "\(.*\)",$/\1/p' bazel/host/xcode.bzl)"
+            if [ -z "$build" ]; then
+              echo "bazel/host/xcode.bzl's XCODE_PINS has no build line this step can read."
+              exit 1
+            fi
+            for app in /Applications/Xcode*.app; do
+              if [ "$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist")" = "$build" ]; then
+                echo "export DEVELOPER_DIR=\"$(cd "$app" && pwd -P)/Contents/Developer\"" >> "$BASH_ENV"
+                exit 0
+              fi
+            done
+            echo "This runner image has no Xcode $build (bazel/host/xcode.bzl)."
+            exit 1
+      - run:
+          name: Install the Metal toolchain
+          command: xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          no_output_timeout: 30m
+      - run:
+          name: Install Bazelisk
+          command: |
+            mkdir -p "$HOME/bin"
+            curl -fsSL -o "$HOME/bin/bazelisk" https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-darwin-arm64
+            chmod +x "$HOME/bin/bazelisk"
+            echo 'export PATH="$HOME/bin:$PATH"' >> "$BASH_ENV"
+      - run:
+          name: Build boot files and GPU driver
+          command: bazelisk build --show_progress_rate_limit=30 //:boot //:gpu
+          no_output_timeout: 60m
+      - run:
+          name: Collect outputs
+          command: |
+            rm -rf /tmp/dist
+            mkdir -p /tmp/dist
+            bazelisk cquery --output=files //:boot //:gpu | sort -u > /tmp/files.txt
+            while IFS= read -r f; do
+              if [ -e "$f" ]; then
+                cp -R "$f" /tmp/dist/
+              fi
+            done < /tmp/files.txt
+            cd /tmp/dist
+            shasum -a 256 -- * > SHA256SUMS
+            tar -czf /tmp/mariko-v2-debug-boot-gpu.tar.gz -C /tmp/dist .
+            shasum -a 256 /tmp/mariko-v2-debug-boot-gpu.tar.gz > /tmp/SHA256SUMS
+            cat /tmp/SHA256SUMS
+      - store_artifacts:
+          path: /tmp/mariko-v2-debug-boot-gpu.tar.gz
+          destination: mariko-v2-debug-boot-gpu.tar.gz
+      - store_artifacts:
+          path: /tmp/SHA256SUMS
+          destination: SHA256SUMS
